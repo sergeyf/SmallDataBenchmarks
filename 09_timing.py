@@ -71,23 +71,33 @@ def main() -> None:
     if not write_header:
         done = set(pd.read_csv(path)[["model", "device", "dataset"]].itertuples(index=False, name=None))
     datasets = timing_datasets()
+    pending = []
+    needed = set()
+    for model, device, fit in runs():
+        if device_filter != "all" and device != device_filter:
+            continue
+        todo = [d for d in datasets if (model, device, d) not in done]
+        if todo:
+            pending.append((model, device, fit, todo))
+            needed.update(todo)
+            needed.add(datasets[0])  # Always warm up on the same small dataset.
+
+    # Keep data preparation outside the timers and share splits across models.
     folds = {}
     for name in datasets:
+        if name not in needed:
+            continue
         X, y = subsample(*load_data(name))
         train, test = next(StratifiedKFold(n_splits=4, shuffle=True, random_state=0).split(X, y))
         folds[name] = (X[train], y[train], X[test], y[test])
+        del X, y
     with open(path, "a", newline="") as f:
         writer = csv.writer(f)
         if write_header:
             writer.writerow(
                 ["model", "device", "dataset", "n_train", "n_test", "fit_seconds", "predict_seconds", "auroc"]
             )
-        for model, device, fit in runs():
-            if device_filter != "all" and device != device_filter:
-                continue
-            todo = [d for d in datasets if (model, device, d) not in done]
-            if not todo:
-                continue
+        for model, device, fit, todo in pending:
             X_train, y_train, X_test, _ = folds[datasets[0]]
             fit(X_train, y_train, 0).predict_proba(X_test)  # warm-up, not timed
             for dataset in todo:
@@ -99,6 +109,8 @@ def main() -> None:
                 proba = fitted.predict_proba(X_test)
                 predict_seconds = time.perf_counter() - start
                 auroc = weighted_auroc(y_test, proba)
+                # Release the previous model outside the timers, before the next fit allocates its weights.
+                del fitted, proba
                 writer.writerow(
                     [model, device, dataset, len(y_train), len(y_test), fit_seconds, predict_seconds, auroc]
                 )
